@@ -11,12 +11,17 @@ import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
 
-// yt-dlp binary — try PATH first, fall back to the winget install location.
-// Uses LOCALAPPDATA env var instead of a hardcoded username so it works for any user account.
+// yt-dlp binary name per platform
 const YTDLP_BIN = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
-const YTDLP_WINGET_FALLBACK = process.platform === 'win32'
-  ? `${process.env.LOCALAPPDATA}\\Microsoft\\WinGet\\Packages\\yt-dlp.yt-dlp_Microsoft.WinGet.Source_8wekyb3d8bbwe\\yt-dlp.exe`
-  : null;
+
+// Well-known install locations per platform to try if PATH lookup fails
+const FALLBACK_PATHS = {
+  win32: process.env.LOCALAPPDATA
+    ? `${process.env.LOCALAPPDATA}\\Microsoft\\WinGet\\Packages\\yt-dlp.yt-dlp_Microsoft.WinGet.Source_8wekyb3d8bbwe\\yt-dlp.exe`
+    : null,
+  linux: '/usr/local/bin/yt-dlp',
+  darwin: '/usr/local/bin/yt-dlp',
+};
 
 // Simple in-memory cache: videoId → { url, expires }
 const cache = new Map();
@@ -52,15 +57,21 @@ export async function getStreamUrl(videoId) {
     const { stdout } = await execFileAsync(YTDLP_BIN, args, { timeout: 20000 });
     url = stdout.trim().split('\n')[0]; // take first URL if multiple formats returned
   } catch (err) {
-    // If PATH lookup failed, try the known winget install location for this user
-    if (err.code === 'ENOENT' && YTDLP_WINGET_FALLBACK) {
+    // If PATH lookup failed, try the platform-specific fallback paths
+    const fallbackPath = FALLBACK_PATHS[process.platform];
+    if (err.code === 'ENOENT' && fallbackPath) {
       try {
-        const { stdout } = await execFileAsync(YTDLP_WINGET_FALLBACK, args, { timeout: 20000 });
+        const { stdout } = await execFileAsync(fallbackPath, args, { timeout: 20000 });
         url = stdout.trim().split('\n')[0];
       } catch (fallbackErr) {
+        const installHint = process.platform === 'win32'
+          ? 'winget install yt-dlp.yt-dlp'
+          : process.platform === 'darwin'
+            ? 'brew install yt-dlp'
+            : 'sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && sudo chmod a+rx /usr/local/bin/yt-dlp';
         throw new Error(
-          `yt-dlp not found on PATH or at winget install location.\n` +
-          `Install with: winget install yt-dlp.yt-dlp\nOriginal error: ${err.message}`
+          `yt-dlp not found. Install it with: ${installHint}\n` +
+          `Original error: ${err.message}`
         );
       }
     } else {

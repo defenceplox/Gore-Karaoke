@@ -1,0 +1,56 @@
+appId: com.gorekaraoke.app
+productName: Gore Karaoke
+copyright: Copyright 2026 Gore Karaoke
+
+directories:
+  output: dist-electron
+  buildResources: build
+
+files:
+  - electron/**/*
+  - package.json
+
+extraResources:
+  - from: server
+    to: server
+    filter:
+      - "**/*"
+      - "!node_modules"
+  - from: client/display/dist
+    to: display-dist
+  - from: client/mobile/dist
+    to: mobile-dist
+
+asar: true
+compression: normal
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+  icon: build/icon.ico
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: "Gore Karaoke"
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+  icon: build/icon.icns
+  category: public.app-category.entertainment
+
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+  category: AudioVideo

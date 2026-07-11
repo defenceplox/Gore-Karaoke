@@ -19,7 +19,9 @@ import uploadRouter from './routes/upload.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const PORT = process.env.PORT || 3000;
+const HTTP_PORT  = Number(process.env.HTTP_PORT)  || 3000;
+const HTTPS_PORT = Number(process.env.HTTPS_PORT)  || 3443;
+const isElectron = process.env.ELECTRON_RUN === '1';
 // Resolve cert paths relative to the server/ directory so they work
 // regardless of which directory pnpm/node is invoked from.
 const _serverRoot = path.resolve(__dirname, '..');
@@ -37,8 +39,12 @@ app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
 
 // Serve built frontend assets
-const displayDist = path.join(__dirname, '../../client/display/dist');
-const mobileDist  = path.join(__dirname, '../../client/mobile/dist');
+// In Electron, paths are passed via env vars
+const displayDist = process.env.DISPLAY_DIST_PATH
+  || path.join(__dirname, '../../client/display/dist');
+const mobileDist  = process.env.MOBILE_DIST_PATH
+  || path.join(__dirname, '../../client/mobile/dist');
+
 if (fs.existsSync(displayDist)) app.use('/display', express.static(displayDist));
 if (fs.existsSync(mobileDist))  app.use('/remote',  express.static(mobileDist));
 
@@ -55,6 +61,11 @@ if (fs.existsSync(CA_CERT_PATH)) {
     res.sendFile(CA_CERT_PATH);
   });
 }
+
+// ── Health check endpoint (used by Electron + Docker) ───────────────────────
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', uptime: process.uptime() });
+});
 
 // API routes
 app.use('/api/songs',    songsRouter);
@@ -78,36 +89,44 @@ app.get('/', (req, res) => {
     display: '/display',
     remote:  '/remote',
     api:     '/api',
+    health:  '/health',
   });
 });
 
-// ── HTTP(S) server ───────────────────────────────────────────────────────────
-let server;
+// ── HTTP + HTTPS servers ─────────────────────────────────────────────────────
+const httpServer = http.createServer(app);
+let httpsServer = null;
 const hasCerts = fs.existsSync(CERT_PATH) && fs.existsSync(KEY_PATH);
 
 if (hasCerts) {
-  server = https.createServer(
+  httpsServer = https.createServer(
     { cert: fs.readFileSync(CERT_PATH), key: fs.readFileSync(KEY_PATH) },
     app
   );
-  console.log('🔒 HTTPS enabled (certs found)');
+  console.log('🔒 HTTPS enabled (certs found) — phone mic works on port ' + HTTPS_PORT);
 } else {
-  server = http.createServer(app);
-  console.warn('⚠️  HTTP only — cert generation failed. Check write permissions on the certs/ directory.');
+  console.warn('⚠️  HTTPS disabled — cert generation failed. Check write permissions on the certs/ directory.');
 }
 
-// ── Socket.io ────────────────────────────────────────────────────────────────
-const io = new Server(server, {
+// ── Socket.io — attach to HTTP server ────────────────────────────────────────
+const io = new Server(httpServer, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
+  pingTimeout: 3000,
+  pingInterval: 5000,
 });
-// Attach io to Express so REST routes (e.g. queue.js) can emit socket events
+
+// Also attach Socket.io to HTTPS server if available
+if (httpsServer) {
+  io.attach(httpsServer);
+}
+
 app.set('io', io);
 registerSocketHandlers(io);
 
 // ── PeerJS server (WebRTC signaling for phone mics) ──────────────────────────
 // PeerJS requires HTTPS (WebRTC constraint). Only enable when certs are present.
 if (hasCerts) {
-  const peerServer = ExpressPeerServer(server, {
+  const peerServer = ExpressPeerServer(httpsServer || httpServer, {
     allow_discovery: false,
   });
   app.use('/peerjs', peerServer);
@@ -126,31 +145,65 @@ if (hasCerts) {
 initDb();
 startCleanup();
 
-server.on('error', (err) => {
+// ── Helper to handle listen errors ──────────────────────────────────────────
+function onListenError(err, port) {
   if (err.code === 'EADDRINUSE') {
-    console.error(`❌ Port ${PORT} is already in use. Kill the old process and try again.`);
-    process.exit(1);
+    console.error(`❌ Port ${port} is already in use. Kill the old process and try again.`);
+  } else {
+    console.error(`❌ Failed to listen on port ${port}:`, err);
   }
-  throw err;
+  process.exit(1);
+}
+
+// ── Start servers ───────────────────────────────────────────────────────────
+httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
+  console.log(`\n🎤 Karaoke server running on http://localhost:${HTTP_PORT}`);
+  console.log(`   TV Display → http://localhost:${HTTP_PORT}/display`);
+  console.log(`   Mobile     → http://localhost:${HTTP_PORT}/remote`);
+  console.log(`   Health     → http://localhost:${HTTP_PORT}/health`);
+
+  if (httpsServer) {
+    console.log(`   HTTPS      → https://localhost:${HTTPS_PORT}/display`);
+    console.log(`   Mobile     → https://localhost:${HTTPS_PORT}/remote`);
+    console.log(`   Mic works  → https://<lan-ip>:${HTTPS_PORT}/remote (phones, one-tap through warning)\n`);
+  }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  const protocol = hasCerts ? 'https' : 'http';
-  console.log(`\n🎤 Karaoke server running on ${protocol}://localhost:${PORT}`);
-  console.log(`   TV Display → ${protocol}://localhost:${PORT}/display`);
-  console.log(`   Mobile     → ${protocol}://localhost:${PORT}/remote\n`);
-});
+httpServer.on('error', (err) => onListenError(err, HTTP_PORT));
 
-// ── Graceful shutdown ────────────────────────────────────────────────────────────────────────────
-function shutdown(signal) {
-  console.log(`\n🛑 ${signal} received — shutting down gracefully…`);
-  // Notify all connected clients so they can show a reconnecting state
-  io.emit('server:shutdown');
-  server.close(() => {
-    console.log('✅ HTTP server closed.');
-    // Give socket.io a moment to flush, then exit
-    io.close(() => process.exit(0));
+if (httpsServer) {
+  httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+    console.log(`🔒 HTTPS ready on port ${HTTPS_PORT} — phone mic available`);
   });
+  httpsServer.on('error', (err) => onListenError(err, HTTPS_PORT));
+}
+
+// ── Graceful shutdown ──────────────────────────────────────────────────────
+let shuttingDown = false;
+
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n🛑 ${signal} received — shutting down gracefully…`);
+
+  // Notify all connected clients
+  io.emit('server:shutdown');
+
+  // In Electron, give clients a brief moment to see the shutdown message
+  const closeDelay = isElectron ? 500 : 0;
+
+  setTimeout(() => {
+    io.close(() => {
+      httpServer.close(() => {
+        if (httpsServer) {
+          httpsServer.close(() => process.exit(0));
+        } else {
+          process.exit(0);
+        }
+      });
+    });
+  }, closeDelay);
+
   // Force exit after 5 s if something hangs
   setTimeout(() => process.exit(1), 5000).unref();
 }

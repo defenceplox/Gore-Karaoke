@@ -27,8 +27,15 @@ export default function MicPage({ pin, singerName, nowPlaying, emit, on }) {
     return unsub;
   }, [on]);
 
+  // Check if we're on HTTPS — required for getUserMedia + WebRTC
+  const isSecure = window.isSecureContext;
+
   const startMic = useCallback(async () => {
     setMicError('');
+    if (!isSecure) {
+      setMicError('Mic requires a secure connection. Use the "With Mic" QR code or open https://');
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -140,6 +147,11 @@ export default function MicPage({ pin, singerName, nowPlaying, emit, on }) {
         <div style={{ color: micActive ? theme.colors.primary : theme.colors.textMuted, fontWeight: 600 }}>
           {micActive ? 'Mic ON — tap to stop' : 'Tap to use your phone as a mic'}
         </div>
+        {!isSecure && !micActive && (
+          <p style={{ color: theme.colors.accent, fontSize: 12, textAlign: 'center', maxWidth: 280 }}>
+            Mic needs HTTPS — scan the QR code labeled "With Mic 🎤" on the TV
+          </p>
+        )}
         {micError && <p style={{ color: theme.colors.primary, fontSize: 13, textAlign: 'center' }}>{micError}</p>}
       </div>
 
