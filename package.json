@@ -8,7 +8,12 @@
     "dev:display": "pnpm --filter display dev",
     "dev:mobile": "pnpm --filter mobile dev",
     "build": "pnpm --filter display build && pnpm --filter mobile build",
-    "start": "pnpm --filter server start"
+    "start": "pnpm --filter server start",
+    "electron:dev": "pnpm build && electron electron/main.js",
+    "electron:build:win": "pnpm build && electron-builder --win",
+    "electron:build:mac": "pnpm build && electron-builder --mac",
+    "electron:build:linux": "pnpm build && electron-builder --linux",
+    "electron:build:all": "pnpm build && electron-builder --win --mac --linux"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
