@@ -11,16 +11,22 @@
     "build": "pnpm --filter display build && pnpm --filter mobile build",
     "build:server": "node scripts/build-server.mjs",
     "start": "pnpm --filter server start",
+    "smoke": "node scripts/smoke.mjs",
     "electron:dev": "pnpm build && pnpm build:server && electron electron/main.js",
     "electron:build:win": "pnpm build && pnpm build:server && electron-builder --win",
     "electron:build:mac": "pnpm build && pnpm build:server && electron-builder --mac",
     "electron:build:linux": "pnpm build && pnpm build:server && electron-builder --linux",
-    "electron:build:all": "pnpm build && pnpm build:server && electron-builder --win --mac --linux"
+    "electron:build:all": "pnpm build && pnpm build:server && electron-builder --win --mac --linux",
+    "lint": "node scripts/lint.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
     "electron": "^43.1.0",
-    "electron-builder": "^26.15.3"
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.1"
   },
-  "packageManager": "pnpm@9.0.0"
+  "packageManager": "pnpm@9.0.0",
+  "engines": {
+    "node": ">=22.9.0"
+  }
 }
