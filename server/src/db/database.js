@@ -1,10 +1,7 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import fs from 'fs';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, '../../data/karaoke.db');
+import { DB_PATH } from '../config.js';
 
 let db;
 
@@ -15,9 +12,9 @@ export function getDb() {
 
 export function initDb() {
   fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-  db = new Database(DB_PATH);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
+  db = new DatabaseSync(DB_PATH);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -56,6 +53,26 @@ export function initDb() {
     );
   `);
 
-  console.log('📦 Database initialised:', DB_PATH);
+  console.log('📦 Database initialised (node:sqlite):', DB_PATH);
   return db;
+}
+
+export function closeDb() {
+  if (!db) return;
+  try { db.close(); } catch { /* ignore */ }
+  db = null;
+}
+
+/** Run fn inside a SQLite transaction (node:sqlite has no .transaction helper). */
+export function transaction(fn) {
+  const d = getDb();
+  d.exec('BEGIN');
+  try {
+    const result = fn(d);
+    d.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* ignore rollback error */ }
+    throw err;
+  }
 }

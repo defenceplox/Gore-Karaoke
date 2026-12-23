@@ -4,8 +4,13 @@ import path from 'path';
 /**
  * In-memory index of locally uploaded CDG+MP3 song pairs.
  * Key: sessionId → array of song objects
+ * Rebuilt from disk on startup via rebuildSongIndex().
  */
 const index = new Map();
+
+// Uploads are stored as `<10-hex-prefix>__<original name>.<ext>` so stored
+// filenames are collision-resistant without losing the song title.
+const UPLOAD_PREFIX_RE = /^[0-9a-f]{10}__/i;
 
 /**
  * Parse artist & title from a filename.
@@ -16,6 +21,7 @@ const index = new Map();
  */
 export function parseFilename(filename) {
   const base = path.basename(filename, path.extname(filename))
+    .replace(UPLOAD_PREFIX_RE, '')
     .replace(/^\d+[\s._-]+/, '') // strip leading track numbers
     .trim();
 
@@ -34,23 +40,24 @@ export function parseFilename(filename) {
 
 /**
  * Index uploaded files for a session.
- * Pairs .mp3 files with same-named .cdg files.
- * Returns array of song objects.
+ * Pairs .mp3 files with same-named .cdg files (case-insensitive).
+ * Returns array of newly added song objects.
  */
 export function indexUploadedFiles(sessionId, dir, filenames) {
   const existing = index.get(sessionId) || [];
+  const lowerNames = new Map(filenames.map(f => [f.toLowerCase(), f]));
 
-  const mp3Files = filenames.filter(f => f.toLowerCase().endsWith('.mp3'));
+  const mp3Files = filenames.filter(f => path.extname(f).toLowerCase() === '.mp3');
   const newSongs = [];
 
   for (const mp3 of mp3Files) {
-    const base  = mp3.replace(/\.mp3$/i, '');
-    const cdgFile = base + '.cdg';
-    const cdgPath = path.join(dir, cdgFile);
-    const hasCdg  = fs.existsSync(cdgPath);
+    const ext = path.extname(mp3);
+    const rawBase = mp3.slice(0, -ext.length);
+    const cdgFile = lowerNames.get((rawBase + '.cdg').toLowerCase()) || null;
+    const cleanBase = rawBase.replace(UPLOAD_PREFIX_RE, '');
 
     const { artistName, songTitle } = parseFilename(mp3);
-    const songId = `cdg-${sessionId}-${base}`;
+    const songId = `cdg-${sessionId}-${cleanBase}`;
 
     const song = {
       songId,
@@ -58,7 +65,7 @@ export function indexUploadedFiles(sessionId, dir, filenames) {
       songTitle,
       artistName,
       mp3Url:  `/songs/${sessionId}/${encodeURIComponent(mp3)}`,
-      cdgUrl:  hasCdg ? `/songs/${sessionId}/${encodeURIComponent(cdgFile)}` : null,
+      cdgUrl:  cdgFile ? `/songs/${sessionId}/${encodeURIComponent(cdgFile)}` : null,
     };
 
     // Avoid duplicate entries
@@ -70,6 +77,36 @@ export function indexUploadedFiles(sessionId, dir, filenames) {
 
   index.set(sessionId, existing);
   return newSongs;
+}
+
+/**
+ * Rebuild the in-memory index from server/public/songs/<session>/ on startup.
+ * Restores uploaded songs after a restart without re-uploading.
+ */
+export function rebuildSongIndex(songsDir) {
+  index.clear();
+  if (!fs.existsSync(songsDir)) return 0;
+
+  let total = 0;
+  for (const entry of fs.readdirSync(songsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const sessionId = entry.name;
+    const sessionDir = path.join(songsDir, sessionId);
+    let filenames = [];
+    try {
+      filenames = fs.readdirSync(sessionDir, { withFileTypes: true })
+        .filter(f => f.isFile())
+        .map(f => f.name);
+    } catch {
+      continue;
+    }
+    if (!filenames.some(f => path.extname(f).toLowerCase() === '.mp3')) continue;
+    const added = indexUploadedFiles(sessionId, sessionDir, filenames);
+    total += added.length;
+  }
+
+  if (total > 0) console.log(`🎵 Rebuilt local song index from disk (${total} song(s))`);
+  return total;
 }
 
 /**

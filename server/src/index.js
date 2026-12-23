@@ -2,54 +2,54 @@ import fs from 'fs';
 import https from 'https';
 import http from 'http';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import express from 'express';
-import cors from 'cors';
 import { Server } from 'socket.io';
 import { ExpressPeerServer } from 'peer';
 
-import { initDb } from './db/database.js';
+import { initDb, closeDb, getDb } from './db/database.js';
 import { startCleanup } from './lib/cleanup.js';
+import { rebuildSongIndex } from './lib/songIndex.js';
+import { getYtDlpStatus } from './lib/ytdlp.js';
 import { registerSocketHandlers } from './socket/handlers.js';
 import { ensureCerts } from './lib/certGen.js';
+import { getLanIPs, getExtraCertIPs } from './lib/network.js';
+import { securityAndCors, isAllowedOrigin } from './lib/security.js';
 import songsRouter from './routes/songs.js';
 import queueRouter from './routes/queue.js';
 import sessionsRouter from './routes/sessions.js';
 import uploadRouter from './routes/upload.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-const HTTP_PORT  = Number(process.env.HTTP_PORT)  || 3000;
-const HTTPS_PORT = Number(process.env.HTTPS_PORT)  || 3443;
-const isElectron = process.env.ELECTRON_RUN === '1';
-// Resolve cert paths relative to the server/ directory so they work
-// regardless of which directory pnpm/node is invoked from.
-const _serverRoot = path.resolve(__dirname, '..');
-const CERT_PATH    = path.resolve(_serverRoot, process.env.CERT_PATH    || '../certs/server.pem');
-const KEY_PATH     = path.resolve(_serverRoot, process.env.KEY_PATH     || '../certs/server-key.pem');
-const CA_CERT_PATH = path.resolve(_serverRoot, process.env.CA_CERT_PATH || '../certs/rootCA.pem');
+import {
+  HTTP_PORT,
+  HTTPS_PORT,
+  IS_ELECTRON,
+  CERT_PATH,
+  KEY_PATH,
+  CA_CERT_PATH,
+  DB_PATH,
+  SONGS_DIR,
+  DISPLAY_DIST_PATH,
+  MOBILE_DIST_PATH,
+} from './config.js';
 
 // Auto-generate self-signed certs if missing (replaces mkcert requirement)
 ensureCerts(CERT_PATH, KEY_PATH, CA_CERT_PATH);
 
 // ── Express app ─────────────────────────────────────────────────────────────
 const app = express();
-
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
+app.disable('x-powered-by');
+app.use(securityAndCors);
+app.use(express.json({ limit: '100kb' }));
 
 // Serve built frontend assets
 // In Electron, paths are passed via env vars
-const displayDist = process.env.DISPLAY_DIST_PATH
-  || path.join(__dirname, '../../client/display/dist');
-const mobileDist  = process.env.MOBILE_DIST_PATH
-  || path.join(__dirname, '../../client/mobile/dist');
+const displayDist = DISPLAY_DIST_PATH;
+const mobileDist  = MOBILE_DIST_PATH;
 
 if (fs.existsSync(displayDist)) app.use('/display', express.static(displayDist));
 if (fs.existsSync(mobileDist))  app.use('/remote',  express.static(mobileDist));
 
 // Serve uploaded song files
-const songsDir = path.join(__dirname, '../public/songs');
+const songsDir = SONGS_DIR;
 fs.mkdirSync(songsDir, { recursive: true });
 app.use('/songs', express.static(songsDir));
 
@@ -62,9 +62,40 @@ if (fs.existsSync(CA_CERT_PATH)) {
   });
 }
 
+const hasCerts = fs.existsSync(CERT_PATH) && fs.existsSync(KEY_PATH);
+
 // ── Health check endpoint (used by Electron + Docker) ───────────────────────
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', uptime: process.uptime() });
+app.get('/health', async (req, res) => {
+  let dbStatus = 'ok';
+  try {
+    getDb().prepare('SELECT 1').get();
+  } catch (err) {
+    dbStatus = `error: ${err.message}`;
+  }
+  const ytDlp = await getYtDlpStatus();
+  res.json({
+    status: 'ok',
+    uptime: process.uptime(),
+    node: process.version,
+    checks: {
+      db: dbStatus,
+      songsDir: fs.existsSync(songsDir) ? 'ok' : 'missing',
+      https: hasCerts ? 'enabled' : 'disabled',
+      peerjs: hasCerts ? 'enabled' : 'disabled',
+      ytDlp,
+    },
+  });
+});
+
+// ── Runtime network info for display QR links ───────────────────────────────
+app.get('/api/server-info', (req, res) => {
+  res.json({
+    ok: true,
+    lanIps: [...new Set([...getLanIPs(), ...getExtraCertIPs()])],
+    httpPort: HTTP_PORT,
+    httpsPort: HTTPS_PORT,
+    hasHttps: hasCerts,
+  });
 });
 
 // API routes
@@ -96,7 +127,6 @@ app.get('/', (req, res) => {
 // ── HTTP + HTTPS servers ─────────────────────────────────────────────────────
 const httpServer = http.createServer(app);
 let httpsServer = null;
-const hasCerts = fs.existsSync(CERT_PATH) && fs.existsSync(KEY_PATH);
 
 if (hasCerts) {
   httpsServer = https.createServer(
@@ -110,7 +140,15 @@ if (hasCerts) {
 
 // ── Socket.io — attach to HTTP server ────────────────────────────────────────
 const io = new Server(httpServer, {
-  cors: { origin: '*', methods: ['GET', 'POST'] },
+  cors: {
+    origin: (origin, cb) => cb(null, isAllowedOrigin(origin)),
+    methods: ['GET', 'POST'],
+  },
+  allowRequest: (req, cb) => {
+    const origin = req.headers.origin;
+    if (!origin || isAllowedOrigin(origin, req.headers.host)) return cb(null, true);
+    cb('Origin not allowed', false);
+  },
   pingTimeout: 3000,
   pingInterval: 5000,
 });
@@ -141,9 +179,23 @@ if (hasCerts) {
   console.warn('⚠️  PeerJS disabled — requires HTTPS. Phone mic will not work.');
 }
 
+// JSON error handler (malformed body, multer errors, etc.)
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || err.statusCode
+    || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+  if (status >= 500) console.error('Request error:', err);
+  res.status(status).json({ error: status >= 500 ? 'Internal server error' : (err.message || 'Bad request') });
+});
+
 // ── Init & start ─────────────────────────────────────────────────────────────
 initDb();
 startCleanup();
+rebuildSongIndex(songsDir);
+getYtDlpStatus().then(status => {
+  if (status.available) console.log(`🎬 yt-dlp ${status.version} detected`);
+  else console.warn(`⚠️  yt-dlp unavailable (${status.error}) — YouTube fallback disabled`);
+});
 
 // ── Helper to handle listen errors ──────────────────────────────────────────
 function onListenError(err, port) {
@@ -161,6 +213,8 @@ httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
   console.log(`   TV Display → http://localhost:${HTTP_PORT}/display`);
   console.log(`   Mobile     → http://localhost:${HTTP_PORT}/remote`);
   console.log(`   Health     → http://localhost:${HTTP_PORT}/health`);
+  console.log(`   Database   → ${DB_PATH}`);
+  console.log(`   Songs      → ${songsDir}`);
 
   if (httpsServer) {
     console.log(`   HTTPS      → https://localhost:${HTTPS_PORT}/display`);
@@ -190,14 +244,15 @@ function shutdown(signal) {
   io.emit('server:shutdown');
 
   // In Electron, give clients a brief moment to see the shutdown message
-  const closeDelay = isElectron ? 500 : 0;
+  const closeDelay = IS_ELECTRON ? 500 : 0;
 
   setTimeout(() => {
     io.close(() => {
       httpServer.close(() => {
         if (httpsServer) {
-          httpsServer.close(() => process.exit(0));
+          httpsServer.close(() => { closeDb(); process.exit(0); });
         } else {
+          closeDb();
           process.exit(0);
         }
       });

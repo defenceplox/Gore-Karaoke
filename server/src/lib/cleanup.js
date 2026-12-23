@@ -1,12 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { expireSessions } from '../db/queries.js';
 import { clearSessionIndex } from './songIndex.js';
+import { SONGS_DIR, SESSION_EXPIRY_HOURS } from '../config.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SONGS_DIR = path.join(__dirname, '../../public/songs');
-const MAX_AGE_HOURS = Number(process.env.SESSION_EXPIRY_HOURS) || 8;
+const MAX_AGE_HOURS = SESSION_EXPIRY_HOURS;
 const INTERVAL_MS  = 60 * 60 * 1000; // Run every hour
 
 export function startCleanup() {

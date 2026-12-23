@@ -1,5 +1,5 @@
-import { getDb } from './database.js';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
+import { getDb, transaction } from './database.js';
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
@@ -9,7 +9,7 @@ function generatePin() {
 
 export function createSession() {
   const db = getDb();
-  const id  = uuidv4();
+  const id  = randomUUID();
   let pin;
   // Retry on unlikely collision
   for (let i = 0; i < 10; i++) {
@@ -52,7 +52,7 @@ export function getQueue(sessionId) {
 
 export function addToQueue(sessionId, songData) {
   const db = getDb();
-  const id = uuidv4();
+  const id = randomUUID();
   const maxPos = db
     .prepare(`SELECT COALESCE(MAX(position), -1) as m FROM queue_items WHERE session_id = ? AND status = 'queued'`)
     .get(sessionId).m;
@@ -90,10 +90,9 @@ export function removeFromQueue(sessionId, itemId) {
 export function reorderQueue(sessionId, orderedIds) {
   const db = getDb();
   const update = db.prepare(`UPDATE queue_items SET position = ? WHERE id = ? AND session_id = ?`);
-  const tx = db.transaction((ids) => {
-    ids.forEach((id, index) => update.run(index, id, sessionId));
+  transaction(() => {
+    orderedIds.forEach((id, index) => update.run(index, id, sessionId));
   });
-  tx(orderedIds);
   return getQueue(sessionId);
 }
 
@@ -104,7 +103,7 @@ export function voteForItem(sessionId, itemId, voterId) {
 
   try {
     db.prepare(`INSERT INTO votes (id, queue_item_id, voter_id) VALUES (?, ?, ?)`)
-      .run(uuidv4(), itemId, voterId);
+      .run(randomUUID(), itemId, voterId);
   } catch {
     // Already voted — ignore unique constraint error
   }
@@ -171,6 +170,5 @@ function reorderPositions(sessionId) {
   const db = getDb();
   const items = db.prepare(`SELECT id FROM queue_items WHERE session_id = ? AND status = 'queued' ORDER BY position ASC`).all(sessionId);
   const update = db.prepare(`UPDATE queue_items SET position = ? WHERE id = ?`);
-  const tx = db.transaction(() => items.forEach((item, i) => update.run(i, item.id)));
-  tx();
+  transaction(() => items.forEach((item, i) => update.run(i, item.id)));
 }
