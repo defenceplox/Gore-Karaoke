@@ -23,8 +23,9 @@ export default function UploadPage({ pin }) {
     setStatus('uploading');
     setErrorMsg('');
     const body = new FormData();
-    body.append('mp3', mp3File);
-    body.append('cdg', cdgFile);
+    // Server expects a `files` array (multer upload.array('files', ...)).
+    body.append('files', mp3File);
+    body.append('files', cdgFile);
     try {
       const res = await fetch('/api/upload', {
         method: 'POST',

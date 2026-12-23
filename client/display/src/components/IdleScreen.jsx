@@ -1,17 +1,31 @@
+import { useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import theme from '../theme.js';
 
 export default function IdleScreen({ pin, queueLength, onStart }) {
   // In dev the display Vite runs on 3001, mobile Vite on 3002.
-  // In production everything is served from Express on 3000.
+  // In production everything is served from Express on HTTP_PORT/HTTPS_PORT.
   const isDev = window.location.port === '3001';
-  const serverHost = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-    ? '192.168.0.55'
+  const [serverInfo, setServerInfo] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/server-info')
+      .then(res => (res.ok ? res.json() : null))
+      .then(info => { if (!cancelled && info?.ok) setServerInfo(info); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  const localHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  const serverHost = localHost
+    ? (serverInfo?.lanIps?.[0] || window.location.hostname)
     : window.location.hostname;
-  const serverPort = isDev ? '3002' : '3000';
-  const httpsPort = window.location.port || '3443';
+  const httpPort  = isDev ? '3002' : String(serverInfo?.httpPort || 3000);
+  const httpsPort = isDev ? '3002' : String(serverInfo?.httpsPort || 3443);
+  const httpProto = isDev ? window.location.protocol : 'http:';
   // Trailing slash required — Vite base is /remote/ and redirects without it
-  const httpUrl   = `${window.location.protocol}//${serverHost}:${serverPort}/remote/`;
+  const httpUrl   = `${httpProto}//${serverHost}:${httpPort}/remote/`;
   const httpsUrl  = `https://${serverHost}:${httpsPort}/remote/`;
 
   return (

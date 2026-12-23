@@ -13,6 +13,7 @@ const { app, BrowserWindow } = require('electron');
 const { fork } = require('child_process');
 const path = require('path');
 const http = require('http');
+const fs = require('fs');
 
 const isDev = !app.isPackaged;
 const SERVER_PORT = process.env.PORT || 3000;
@@ -21,11 +22,22 @@ const HEALTH_URL = `http://localhost:${SERVER_PORT}/health`;
 let mainWindow = null;
 let serverProcess = null;
 
+// ── Log to file (visible when packaged) ──────────────────────────────────
+const LOG_PATH = path.join(app.getPath('userData'), 'gore-karaoke.log');
+const logStream = fs.createWriteStream(LOG_PATH, { flags: 'a' });
+
+function log(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  logStream.write(line + '\n');
+  console.log(msg);
+}
+
 function getServerPath() {
   if (isDev) {
     return path.join(__dirname, '..', 'server', 'src', 'index.js');
   }
-  return path.join(process.resourcesPath, 'server', 'src', 'index.js');
+  // Production: use the esbuild-bundled server (includes all JS deps)
+  return path.join(process.resourcesPath, 'server', 'server-bundle.mjs');
 }
 
 function getDisplayDistPath() {
@@ -70,8 +82,18 @@ function startServer() {
   const displayDist = getDisplayDistPath();
   const mobileDist = getMobileDistPath();
 
+  if (!fs.existsSync(serverPath)) {
+    log(`Server not found at: ${serverPath}`);
+    showErrorWindow('Server Not Found', `Could not find server/index.js at:<br><code>${serverPath}</code><br><br>Make sure the app was built correctly.`);
+    return;
+  }
+
+  log(`Server path: ${serverPath}`);
+  log(`Display dist: ${displayDist} (exists: ${fs.existsSync(displayDist)})`);
+  log(`Mobile dist: ${mobileDist} (exists: ${fs.existsSync(mobileDist)})`);
+
   serverProcess = fork(serverPath, [], {
-    stdio: 'pipe',
+    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     env: {
       ...process.env,
       ELECTRON_RUN: '1',
@@ -81,18 +103,19 @@ function startServer() {
     },
   });
 
-  serverProcess.stdout.on('data', (d) => process.stdout.write(`[server] ${d}`));
-  serverProcess.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
+  serverProcess.stdout.on('data', (d) => log(`[srv] ${d.toString().trim()}`));
+  serverProcess.stderr.on('data', (d) => log(`[srv:err] ${d.toString().trim()}`));
 
-  serverProcess.on('exit', (code) => {
-    console.log(`Server exited with code ${code}`);
-    if (code !== 0 && mainWindow) {
-      setTimeout(() => startServer(), 1000);
+  serverProcess.on('exit', (code, signal) => {
+    log(`Server exited (code: ${code}, signal: ${signal})`);
+    if (code !== 0 && mainWindow && !mainWindow.isDestroyed()) {
+      setTimeout(() => startServer(), 2000);
     }
   });
 
   serverProcess.on('error', (err) => {
-    console.error('Failed to start server:', err);
+    log(`Server error: ${err.message}`);
+    showErrorWindow('Server Error', `Failed to start server process:<br><code>${err.message}</code>`);
   });
 }
 
@@ -110,57 +133,67 @@ function createWindow() {
 
   mainWindow.loadURL(`http://localhost:${SERVER_PORT}/display`);
 
-  mainWindow.on('close', (e) => {
-    if (!app.isQuitting) {
-      e.preventDefault();
-      mainWindow.hide();
-    }
+  mainWindow.webContents.on('did-fail-load', (e, code, desc) => {
+    log(`Window load failed: ${code} ${desc}`);
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  mainWindow.on('close', (e) => {
+    if (!app.isQuitting) { e.preventDefault(); mainWindow.hide(); }
   });
+  mainWindow.on('closed', () => { mainWindow = null; });
 }
 
+// ── Show error screen ────────────────────────────────────────────────────
+function showErrorWindow(title, message) {
+  if (mainWindow) return;
+  mainWindow = new BrowserWindow({
+    width: 800, height: 600,
+    backgroundColor: '#000000',
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
+  });
+  mainWindow.loadURL(`data:text/html,
+    <html><body style="background:#1a1a2e;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;padding:40px;text-align:center;">
+    <h1 style="color:#e94560;font-size:28px;">${title}</h1>
+    <p style="color:#8888aa;font-size:16px;max-width:500px;line-height:1.5;">${message}</p>
+    <p style="color:#555;font-size:13px;position:absolute;bottom:20px;">Log: ${LOG_PATH}</p>
+    </body></html>`);
+  mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+// ── App lifecycle ────────────────────────────────────────────────────────
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 app.whenReady().then(async () => {
-  console.log(`Gore Karaoke starting in ${isDev ? 'development' : 'production'} mode...`);
+  log(`Starting (Dev: ${isDev}, ${process.platform}/${process.arch})`);
 
   startServer();
 
   try {
     await waitForServer(HEALTH_URL);
-    console.log('Server is ready');
+    log('Server is ready, opening window...');
     createWindow();
   } catch (err) {
-    console.error('Server failed to start:', err.message);
-    app.quit();
+    log(`Server not ready: ${err.message}`);
+    showErrorWindow('Server Not Responding',
+      `Started the server but it didn't become ready.<br><br>Check the log:<br><code>${LOG_PATH}</code>`);
   }
 
-  app.on('activate', () => {
-    if (mainWindow === null) createWindow();
-  });
+  app.on('activate', () => { if (mainWindow === null) createWindow(); });
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  if (process.platform !== 'darwin') app.quit();
 });
 
-app.on('before-quit', () => {
-  app.isQuitting = true;
-});
+app.on('before-quit', () => { app.isQuitting = true; });
 
 app.on('will-quit', () => {
   if (serverProcess) {
-    console.log('Shutting down server...');
+    log('Shutting down server...');
     serverProcess.kill('SIGTERM');
     setTimeout(() => {
-      if (serverProcess && !serverProcess.killed) {
-        serverProcess.kill('SIGKILL');
-      }
+      if (serverProcess && !serverProcess.killed) serverProcess.kill('SIGKILL');
     }, 3000);
   }
+  logStream.end();
 });

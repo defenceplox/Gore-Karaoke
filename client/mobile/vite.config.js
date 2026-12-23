@@ -7,10 +7,17 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const certsDir  = path.resolve(__dirname, '../../certs');
-const certFile  = path.join(certsDir, 'localhost.pem');
-const keyFile   = path.join(certsDir, 'localhost-key.pem');
+// Server certGen writes server.pem/server-key.pem; keep localhost.pem as a
+// backwards-compatible fallback for existing checkouts.
+const certFile  = fs.existsSync(path.join(certsDir, 'server.pem'))
+  ? path.join(certsDir, 'server.pem')
+  : path.join(certsDir, 'localhost.pem');
+const keyFile   = fs.existsSync(path.join(certsDir, 'server-key.pem'))
+  ? path.join(certsDir, 'server-key.pem')
+  : path.join(certsDir, 'localhost-key.pem');
 const hasCerts  = fs.existsSync(certFile) && fs.existsSync(keyFile);
 const httpsOpts = hasCerts ? { cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile) } : undefined;
+const httpsTarget = `https://localhost:${process.env.HTTPS_PORT || 3443}`;
 
 export default defineConfig({
   plugins: [
@@ -45,10 +52,10 @@ export default defineConfig({
     port: 3002,
     https: httpsOpts,
     proxy: {
-      '/api':    { target: 'https://localhost:3000', secure: false, changeOrigin: true },
-      '/peerjs': { target: 'https://localhost:3000', secure: false, changeOrigin: true },
+      '/api':    { target: httpsTarget, secure: false, changeOrigin: true },
+      '/peerjs': { target: httpsTarget, secure: false, changeOrigin: true },
       '/socket.io': {
-        target:       'https://localhost:3000',
+        target:       httpsTarget,
         ws:           true,
         secure:       false,
         changeOrigin: true,

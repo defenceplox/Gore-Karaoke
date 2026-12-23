@@ -17,6 +17,12 @@ if ! command -v node &>/dev/null; then
   exit 1
 fi
 echo "Node.js $(node -v)"
+NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
+NODE_MINOR="$(node -p "process.versions.node.split('.')[1]")"
+if [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 9 ]; }; then
+  echo "Node.js 22.9+ is required (found $(node -v)) — needed for node:sqlite."
+  exit 1
+fi
 
 if ! command -v pnpm &>/dev/null; then
   echo "Installing pnpm via corepack..."

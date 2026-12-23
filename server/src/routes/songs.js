@@ -3,17 +3,23 @@ import https from 'https';
 import http from 'http';
 import { searchYouTube } from '../lib/youtube.js';
 import { searchLocalSongs, getAllLocalSongs } from '../lib/songIndex.js';
-import { getStreamUrl, evictStreamUrl } from '../lib/ytdlp.js';
+import { getStreamUrl, evictStreamUrl, isValidVideoId } from '../lib/ytdlp.js';
 import { fetchLyrics } from '../lib/lyrics.js';
+import { isRateLimited } from '../lib/rateLimit.js';
+import { clientKey } from '../lib/security.js';
 
 const router = express.Router();
 
+const SEARCH_SOURCES = new Set(['all', 'youtube', 'local']);
+
 // GET /api/songs/search?q=bohemian+rhapsody&source=all|youtube|local
 router.get('/search', async (req, res) => {
-  const query  = req.query.q?.trim();
+  const query  = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const source = req.query.source || 'all';
 
   if (!query) return res.status(400).json({ error: 'Missing query parameter "q"' });
+  if (query.length > 200) return res.status(400).json({ error: 'Query too long' });
+  if (!SEARCH_SOURCES.has(source)) return res.status(400).json({ error: 'Invalid source' });
 
   try {
     const results = [];
@@ -30,7 +36,7 @@ router.get('/search', async (req, res) => {
 
     res.json({ ok: true, results });
   } catch (err) {
-    console.error('Song search error:', err);
+    console.error('Song search error:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -44,13 +50,20 @@ router.get('/local', (req, res) => {
 // Returns LRC synced lyrics (or plain text fallback) via LRCLIB.
 router.get('/lyrics', async (req, res) => {
   const { title, artist, duration } = req.query;
-  if (!title) return res.status(400).json({ error: 'Missing title' });
+  if (typeof title !== 'string' || !title.trim()) return res.status(400).json({ error: 'Missing title' });
+  if (title.length > 300 || (artist !== undefined && (typeof artist !== 'string' || artist.length > 300))) {
+    return res.status(400).json({ error: 'Invalid lyrics query' });
+  }
+  const durationNum = duration !== undefined ? Number(duration) : 0;
+  if (!Number.isFinite(durationNum) || durationNum < 0 || durationNum > 86400) {
+    return res.status(400).json({ error: 'Invalid duration' });
+  }
   try {
-    console.log(`🎵 Lyrics fetch: "${title}" by "${artist || '(no artist)'}"`)
+    console.log(`🎵 Lyrics fetch: "${title}" by "${artist || '(no artist)'}"`);
     const result = await fetchLyrics(
-      title,
-      artist || '',
-      duration ? Number(duration) : 0,
+      title.trim(),
+      typeof artist === 'string' ? artist.trim() : '',
+      durationNum,
     );
     console.log(`🎵 Lyrics result: lrc=${result.lrc ? 'YES ✓' : 'no'} plain=${result.plain ? 'YES ✓' : 'no'}`);
     res.json({ ok: true, ...result });
@@ -66,7 +79,13 @@ router.get('/lyrics', async (req, res) => {
 // Supports Range requests so the <audio> element can seek.
 router.get('/ytproxy', async (req, res) => {
   const { videoId } = req.query;
-  if (!videoId) return res.status(400).json({ error: 'Missing videoId' });
+  if (typeof videoId !== 'string' || !isValidVideoId(videoId)) {
+    return res.status(400).json({ error: 'Invalid videoId' });
+  }
+
+  if (isRateLimited(clientKey(req), 'ytproxy')) {
+    return res.status(429).json({ error: 'Too many stream requests — slow down' });
+  }
 
   let streamUrl;
   try {
@@ -76,10 +95,23 @@ router.get('/ytproxy', async (req, res) => {
   } catch (err) {
     console.error(`yt-dlp error for ${videoId}:`, err.message);
     evictStreamUrl(videoId);
+    if (err.code === 'INVALID_VIDEO_ID') return res.status(400).json({ error: err.message });
+    if (err.code === 'YTDLP_BUSY') return res.status(503).json({ error: err.message });
+    if (err.code === 'YTDLP_MISSING') return res.status(503).json({ error: err.message });
     return res.status(500).json({ error: `yt-dlp failed: ${err.message}` });
   }
 
-  const parsed = new URL(streamUrl);
+  let parsed;
+  try {
+    parsed = new URL(streamUrl);
+  } catch {
+    evictStreamUrl(videoId);
+    return res.status(502).json({ error: 'yt-dlp returned an invalid URL' });
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    evictStreamUrl(videoId);
+    return res.status(502).json({ error: 'Unsupported stream URL protocol' });
+  }
   const transport = parsed.protocol === 'https:' ? https : http;
 
   const proxyReq = transport.get(
@@ -97,6 +129,7 @@ router.get('/ytproxy', async (req, res) => {
     (upstream) => {
       // If YouTube invalidated the URL, evict cache and return 502
       if (upstream.statusCode === 403 || upstream.statusCode === 410) {
+        upstream.resume();
         evictStreamUrl(videoId);
         return res.status(502).json({ error: 'Stream URL expired — retry' });
       }
@@ -112,13 +145,19 @@ router.get('/ytproxy', async (req, res) => {
       if (!res.getHeader('content-type')) res.setHeader('content-type', 'audio/mp4');
 
       upstream.pipe(res);
-      req.on('close', () => upstream.destroy());
+      res.on('close', () => {
+        if (!res.writableEnded) upstream.destroy();
+      });
     },
   );
 
+  proxyReq.setTimeout(30_000, () => {
+    proxyReq.destroy(new Error('Upstream stream timeout'));
+  });
   proxyReq.on('error', (err) => {
     console.error('Proxy stream error:', err.message);
     if (!res.headersSent) res.status(502).json({ error: 'Stream proxy error' });
+    else res.destroy();
   });
 });
 
