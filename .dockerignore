@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+node_modules
+**/node_modules
+dist
+**/dist
+dist-server
+certs
+server/data
+server/public/songs
+.tools
+.cache
+*.log

@@ -137,36 +137,6 @@ function Invoke-Checked {
     }
 }
 
-function Get-UsablePythonCommand {
-    $candidates = @(
-        @{ Name = 'python'; Args = @('--version') },
-        @{ Name = 'python3'; Args = @('--version') },
-        @{ Name = 'py'; Args = @('-3', '--version') }
-    )
-
-    foreach ($candidate in $candidates) {
-        $cmd = Get-Command $candidate.Name -ErrorAction SilentlyContinue
-        if (-not $cmd) { continue }
-
-        $src = $cmd.Source
-        if (-not $src) { continue }
-
-        # Ignore Windows Store app execution aliases; node-gyp cannot use these shims.
-        if ($src -match '\\Microsoft\\WindowsApps\\') { continue }
-
-        try {
-            & $src @($candidate.Args) *> $null
-            if ($LASTEXITCODE -eq 0) {
-                return $src
-            }
-        } catch {
-            continue
-        }
-    }
-
-    return $null
-}
-
 function Invoke-PnpmChecked {
     param(
         [string[]]$PnpmArgs,
@@ -186,7 +156,6 @@ function Invoke-PnpmChecked {
     }
 }
 
-$pythonExe = Get-UsablePythonCommand
 
 # -- Detect OS architecture early ---------------------------------------------------
 # RuntimeInformation is .NET Core / PS 7+ only; Win PowerShell 5.1 uses .NET Framework
@@ -316,25 +285,6 @@ if (-not $nodeExe) {
     exit 1
 }
 
-# -- Python -------------------------------------------------------------------------
-# node-gyp needs Python to compile better-sqlite3 when no prebuilt exists for the
-# current Node version. Not required on most LTS installs, but auto-install it now
-# to avoid a confusing failure later.
-
-if (-not $pythonExe) {
-    Write-Host "[INFO] Python not found. Attempting automatic install..." -ForegroundColor Yellow
-    Install-WingetPackage -Id "Python.Python.3.12" -DisplayName "Python 3.12"
-    $pythonExe = Get-UsablePythonCommand
-    if ($pythonExe) {
-        Write-Host "[INFO] Python installed successfully." -ForegroundColor Green
-    } else {
-        Write-Host "[WARN] Python is still not usable from PATH." -ForegroundColor Yellow
-        Write-Host "       If 'pnpm install' needs to compile better-sqlite3, install Python 3 and re-run." -ForegroundColor Yellow
-        Write-Host "       Example: winget install --id Python.Python.3.12 --architecture arm64" -ForegroundColor Yellow
-    }
-    Write-Host ""
-}
-
 # -- pnpm ---------------------------------------------------------------------------
 
 if ($effectiveMode -eq 'native' -and -not (Check-Command "pnpm")) {
@@ -372,6 +322,17 @@ if (-not (Check-Command "yt-dlp")) {
 $nodeArch = & $nodeExe -e "process.stdout.write(process.arch)" 2>$null
 $nodeVersion = & $nodeExe -e "process.stdout.write(process.version)" 2>$null
 
+if ($nodeVersion -match '^v(\d+)\.(\d+)') {
+    $nodeMajor = [int]$Matches[1]
+    $nodeMinor = [int]$Matches[2]
+    if ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 9)) {
+        Write-Host "[ERROR] Node.js 22.9+ is required (found $nodeVersion) for node:sqlite." -ForegroundColor Red
+        Write-Host "        Install Node.js 22 LTS from https://nodejs.org and re-run." -ForegroundColor Red
+        Read-Host "Press Enter to exit"
+        exit 1
+    }
+}
+
 if ($osArch -eq "arm64") {
     Write-Host "[INFO] Detected ARM64 host (Snapdragon / Windows on ARM)." -ForegroundColor Cyan
 
@@ -388,59 +349,7 @@ if ($osArch -eq "arm64") {
         Write-Host "[INFO] Node.js is native ARM64." -ForegroundColor Green
     }
 
-    # If better-sqlite3 has no prebuilt for this Node version it will fall back to
-    # node-gyp compilation, which requires MSVC with the ARM64 cross-compile target.
-    if ($effectiveMode -eq 'native' -and -not (Check-Command "cl")) {
-        Write-Host "[INFO] MSVC (cl.exe) not in PATH. If 'pnpm install' fails for better-sqlite3," -ForegroundColor DarkYellow
-        Write-Host "       install Visual Studio Build Tools 2022 with:" -ForegroundColor DarkYellow
-        Write-Host "         - 'Desktop development with C++'" -ForegroundColor DarkYellow
-        Write-Host "         - 'MSVC v143 ARM64 build tools' optional component" -ForegroundColor DarkYellow
-        Write-Host ""
-    }
-}
 
-# -- Stale native addon guard -------------------------------------------------------
-# better-sqlite3 compiles a .node binary that is architecture-specific.
-# If node_modules was previously installed with a different Node arch (e.g. x64
-# node_modules now being run by an ARM64 Node binary), the server will crash on
-# startup.  Detect the mismatch here and force a clean reinstall.
-
-function Get-PEArch($filePath) {
-    try {
-        $bytes    = [System.IO.File]::ReadAllBytes($filePath)
-        $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-        $machine  = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-        switch ($machine) {
-            0x8664 { return "x64"   }
-            0xAA64 { return "arm64" }
-            0x014C { return "x86"   }
-            default { return "unknown" }
-        }
-    } catch { return "unknown" }
-}
-
-$runtimeMarkerDir = Join-Path $launcherCacheRoot 'runtime'
-$runtimeMarkerPath = Join-Path $runtimeMarkerDir 'runtime-marker.txt'
-$runtimeMarker = "$effectiveMode|$nodeArch|$nodeVersion"
-$requiresCleanInstall = $false
-
-if (Test-Path 'node_modules') {
-    if (-not (Test-Path $runtimeMarkerPath)) {
-        $requiresCleanInstall = $true
-        Write-Host "[WARN] Existing node_modules has no runtime marker; forcing clean install." -ForegroundColor Yellow
-    } else {
-        $previousMarker = (Get-Content $runtimeMarkerPath -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($previousMarker -ne $runtimeMarker) {
-            $requiresCleanInstall = $true
-            Write-Host "[WARN] Runtime changed ($previousMarker -> $runtimeMarker). Rebuilding dependencies..." -ForegroundColor Yellow
-        }
-    }
-}
-
-if ($requiresCleanInstall) {
-    Write-Host "[INFO] Removing node_modules for clean rebuild..." -ForegroundColor Cyan
-    Remove-Item -Recurse -Force 'node_modules' -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force 'server\node_modules' -ErrorAction SilentlyContinue
 }
 
 # -- Dependencies -------------------------------------------------------------------
@@ -450,35 +359,6 @@ if (-not (Test-Path "node_modules")) {
     Invoke-PnpmChecked -PnpmArgs @('install', '--ignore-scripts=false') -FailureMessage "Dependency installation failed."
     Write-Host ""
 }
-
-$sqliteBindingGlob = 'node_modules\.pnpm\better-sqlite3@*\node_modules\better-sqlite3\build\Release\better_sqlite3.node'
-$hasSqliteBinding = [bool](Get-ChildItem -Path $sqliteBindingGlob -ErrorAction SilentlyContinue)
-if (-not $hasSqliteBinding) {
-    Write-Host "[WARN] better-sqlite3 native binding is missing. Reinstalling dependencies..." -ForegroundColor Yellow
-    Invoke-PnpmChecked -PnpmArgs @('install', '--ignore-scripts=false') -FailureMessage "Dependency reinstall failed while fixing better-sqlite3."
-
-    Write-Host "[INFO] Rebuilding better-sqlite3 explicitly..." -ForegroundColor Cyan
-    Invoke-PnpmChecked -PnpmArgs @('--filter', 'server', 'rebuild', 'better-sqlite3') -FailureMessage "better-sqlite3 rebuild failed."
-
-    $hasSqliteBinding = [bool](Get-ChildItem -Path $sqliteBindingGlob -ErrorAction SilentlyContinue)
-}
-
-if (-not $hasSqliteBinding) {
-    Write-Host "[ERROR] better-sqlite3 is still missing its native binding." -ForegroundColor Red
-    if (-not $pythonExe) {
-        Write-Host "        Python is not usable from PATH. Install Python 3 and re-run." -ForegroundColor Red
-    }
-    if ($effectiveMode -eq 'native' -and $osArch -eq 'arm64') {
-        Write-Host "        On ARM64 native mode, install Visual Studio Build Tools 2022 with MSVC v143 ARM64 tools." -ForegroundColor Red
-    } elseif ($effectiveMode -eq 'emulated' -and $osArch -eq 'arm64') {
-        Write-Host "        Emulated mode could not produce a compatible prebuilt/binary; try: .\launch.ps1 -Mode native" -ForegroundColor Red
-    }
-    Read-Host "Press Enter to exit"
-    exit 1
-}
-
-New-Item -ItemType Directory -Force -Path $runtimeMarkerDir | Out-Null
-Set-Content -Path $runtimeMarkerPath -Value $runtimeMarker -NoNewline
 
 # -- Environment --------------------------------------------------------------------
 

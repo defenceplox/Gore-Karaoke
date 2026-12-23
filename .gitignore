@@ -4,6 +4,7 @@ node_modules/
 
 # Build output
 dist/
+dist-server/
 
 # Environment
 .env
@@ -35,7 +36,3 @@ TODO.md
 # Local launcher/runtime cache
 .tools/
 .cache/
-
-# Docker (not needed for Windows launcher)
-Dockerfile
-docker-compose.yml

@@ -1,0 +1,24 @@
+services:
+  karaoke:
+    build:
+      context: .
+      args:
+        YTDLP_VERSION: ${YTDLP_VERSION:-latest}
+    image: gore-karaoke:local
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-3000}:3000"
+      - "${HTTPS_PORT:-3443}:3443"
+    environment:
+      HTTP_PORT: 3000
+      HTTPS_PORT: 3443
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      SESSION_EXPIRY_HOURS: ${SESSION_EXPIRY_HOURS:-8}
+      # Set LAN_IP to the host's LAN address so the auto-generated HTTPS cert
+      # covers it when running in bridge mode (needed for phone mic HTTPS).
+      CERT_EXTRA_IPS: ${LAN_IP:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+    volumes:
+      - ./server/data:/app/server/data
+      - ./server/public/songs:/app/server/public/songs
+      - ./certs:/app/certs
